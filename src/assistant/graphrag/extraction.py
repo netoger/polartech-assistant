@@ -26,16 +26,37 @@ def _hint(text: str) -> str:
     if "## Состав узлов" in text and "## Коды ошибок" in text:
         return "Извлеки BELONGS_TO, для первой строки узлов HAS_PART, IS_A, SUPPLIED_BY, для первой ошибки INDICATES."
     if "## Состав узлов" in text:
-        return "Извлеки BELONGS_TO и только для первой строки списка HAS_PART, IS_A, SUPPLIED_BY."
+        return (
+            "Верни четыре связи: модель BELONGS_TO линейка, модель HAS_PART деталь, "
+            "деталь IS_A узел, деталь SUPPLIED_BY поставщик. В entities оставь []."
+        )
     if "## Коды ошибок" in text:
-        return "Только INDICATES для первой строки списка ошибок."
+        return "Только одна связь: ErrorCode INDICATES Component. Бери название узла из кавычек."
     if text.startswith("# Отчёт"):
         return "Извлеки FAILED от модели оборудования к отказавшему узлу."
     if text.startswith("# Регламент"):
-        return "От кода ошибки извлеки FIXED_BY и INDICATES. Нет ошибки — верни два пустых списка."
+        return (
+            "Верни две связи: ErrorCode FIXED_BY Procedure (значение object — код SP из заголовка), "
+            "ErrorCode INDICATES Component. Если кода ошибки нет, верни два пустых списка."
+        )
     if text.startswith("# Сервисный бюллетень"):
-        return "Извлеки IS_A, SUPPLIED_BY и при замене REPLACED_BY от старой детали к новой."
+        return (
+            "Узел в скобках: Part IS_A Component. При замене: старая Part REPLACED_BY новая Part. "
+            "Указанная деталь поставщика: Part SUPPLIED_BY Supplier. Сохраняй буквенный суффикс артикула."
+        )
     return "Извлеки все факты по схеме."
+
+
+def _sample(text: str) -> str:
+    """Длинная таблица провоцирует обрыв JSON. Оставляем по одному образцу из каждого списка."""
+    if "## Состав узлов" in text or "## Коды ошибок" in text:
+        lines = text.splitlines()
+        return "\n".join(
+            line for i, line in enumerate(lines) if not (i and line.startswith("- ") and lines[i - 1].startswith("- "))
+        )
+    if text.startswith("# Регламент"):
+        return text.partition("## Порядок работ")[0].strip()
+    return text
 
 
 def _parse(content: str) -> dict:
@@ -124,9 +145,13 @@ def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
     Функция не падает ни на каком ответе модели: одна повторная попытка, затем пустой результат.
     """
     codes = find_codes(chunk.text)
-    request = f"{chunk.text}\n\n{_hint(chunk.text)}"
-    if codes:
+    sample = _sample(chunk.text)
+    request = f"{sample}\n\n{_hint(sample)}"
+    if sample.startswith("# Отчёт"):
         request += f" Коды: {', '.join(codes)}."
+    elif codes:
+        typed = [f"{code_type(code)}={code}" for code in find_codes(sample)]
+        request += f" Коды: {', '.join(typed)}."
     for attempt in range(2):
         # Изменённый запрос при повторе обходит кеш предыдущего неполного JSON.
         prompt = request if not attempt else request + " Ответ строго по схеме, без пояснений и повторов."
