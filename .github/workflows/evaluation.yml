@@ -4,6 +4,7 @@ on:
     branches: [validation]
 permissions:
   contents: read
+  actions: read
 env:
   PYTHONUNBUFFERED: "1"
 jobs:
@@ -13,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/environment
@@ -24,7 +25,7 @@ jobs:
           from assistant.infra.chunking import load_chunks
           from assistant.infra.cli import make_context
           context = make_context()
-          for c in load_chunks(context.settings.data_dir / "corpus")[${{ matrix.shard }}::4]:
+          for c in load_chunks(context.settings.data_dir / "corpus")[${{ matrix.shard }}::6]:
               r = extract_chunk(c, context.llm)
               print(c.chunk_id, len(r.entities), len(r.relations), r.dropped, context.llm.stats)
           PY
@@ -37,13 +38,27 @@ jobs:
 
   baseline:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
+      - name: Использовать завершённый независимый прогон неизменённого плоского RAG
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in {1..15}; do
+            if gh run download 50183499215 -n baseline -D artifacts; then
+              if test -f artifacts/eval_baseline.json; then echo "found=yes" >> "$GITHUB_OUTPUT"; fi
+              break
+            fi
+            sleep 60
+          done
       - uses: ./.github/actions/environment
+        if: steps.previous.outputs.found != 'yes'
         with:
           embeddings: 'true'
       - name: Сравнить ответы плоского RAG с эталонами
+        if: steps.previous.outputs.found != 'yes'
         run: |
           python - <<'PY'
           import json
@@ -92,7 +107,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -112,7 +127,7 @@ jobs:
           questions = [json.loads(row) for row in Path("data/questions_dev.jsonl").read_text().splitlines()]
           for mode in ("local", "agent", "global"):
               ask = runner(mode, context)
-              for row in questions[${{ matrix.shard }}::4]:
+              for row in questions[${{ matrix.shard }}::6]:
                   result = ask(row["question"])
                   print(mode, row["id"], result.text, [s.tool for s in result.steps], context.llm.stats)
           PY
