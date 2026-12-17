@@ -18,7 +18,7 @@ runs:
         echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
         docker run --name ollama -d -p 127.0.0.1:11434:11434 -e OLLAMA_KEEP_ALIVE=1h \
           -e OLLAMA_CONTEXT_LENGTH=8192 -e OLLAMA_NUM_PARALLEL=1 ollama/ollama:0.15.4
-        curl --retry 10 --retry-connrefused --retry-delay 2 -fsS localhost:11434/api/version
+        curl --retry 15 --retry-all-errors --retry-delay 2 -fsS localhost:11434/api/version
         pull() {
           for attempt in 1 2 3; do
             if docker exec ollama ollama pull "$1" >pull.log 2>&1; then return 0; fi

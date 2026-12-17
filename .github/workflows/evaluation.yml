@@ -103,7 +103,7 @@ jobs:
       - name: Проверить поиск и агента с настоящей учебной ERP
         run: |
           uvicorn erp.app:app --port 8100 >erp.log 2>&1 &
-          curl --retry 10 --retry-connrefused --retry-delay 2 -fsS localhost:8100/health
+          curl --retry 15 --retry-all-errors --retry-delay 2 -fsS localhost:8100/health
           python - <<'PY'
           import json
           from pathlib import Path
