@@ -1,0 +1,155 @@
+name: Проверка четырёх режимов
+on:
+  push:
+    branches: [validation]
+permissions:
+  contents: read
+env:
+  PYTHONUNBUFFERED: "1"
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/environment
+      - name: Проверить извлечение из части корпуса
+        run: |
+          python - <<'PY'
+          from assistant.graphrag.extraction import extract_chunk
+          from assistant.infra.chunking import load_chunks
+          from assistant.infra.cli import make_context
+          context = make_context()
+          for c in load_chunks(context.settings.data_dir / "corpus")[${{ matrix.shard }}::4]:
+              r = extract_chunk(c, context.llm)
+              print(c.chunk_id, len(r.entities), len(r.relations), r.dropped, context.llm.stats)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: extraction-${{ matrix.shard }}
+          path: artifacts/llm_cache
+          retention-days: 2
+
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/environment
+        with:
+          embeddings: 'true'
+      - name: Сравнить ответы плоского RAG с эталонами
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from assistant.infra.cli import make_context
+          ctx = make_context()
+          ctx.flat()
+          print("Готов векторный индекс")
+          ctx.llm.embed([json.loads(q)["question"] for q in Path("data/questions_dev.jsonl").read_text().splitlines()])
+          PY
+          python -m assistant eval --mode baseline
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: baseline
+          path: artifacts
+          retention-days: 2
+
+  index:
+    needs: extract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: extraction-*
+          path: artifacts/llm_cache
+          merge-multiple: true
+      - uses: ./.github/actions/environment
+      - run: |
+          python -m assistant eval-extraction
+          python -m assistant index
+          cat artifacts/communities.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: index
+          path: artifacts
+          retention-days: 2
+
+  questions:
+    needs: index
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: index
+          path: artifacts
+      - uses: ./.github/actions/environment
+      - name: Проверить поиск и агента с настоящей учебной ERP
+        run: |
+          uvicorn erp.app:app --port 8100 >erp.log 2>&1 &
+          curl --retry 10 --retry-connrefused --retry-delay 2 -fsS localhost:8100/health
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from assistant.infra.cli import make_context, runner
+          context = make_context()
+          questions = [json.loads(row) for row in Path("data/questions_dev.jsonl").read_text().splitlines()]
+          for mode in ("local", "agent", "global"):
+              ask = runner(mode, context)
+              for row in questions[${{ matrix.shard }}::4]:
+                  result = ask(row["question"])
+                  print(mode, row["id"], result.text, [s.tool for s in result.steps], context.llm.stats)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: questions-${{ matrix.shard }}
+          path: artifacts/llm_cache
+          retention-days: 2
+
+  replay:
+    needs: [questions, baseline]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: baseline
+          path: artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: questions-*
+          path: artifacts/llm_cache
+          merge-multiple: true
+      - name: Прогон с нуля по инструкции сдачи из кеша
+        run: |
+          cp .env.example .env
+          make up
+          make index
+          make test
+          make lint
+          make eval-all
+          make eval-extraction
+          make ask MODE=agent
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checked-results
+          path: artifacts
+          retention-days: 3
