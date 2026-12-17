@@ -1,7 +1,117 @@
 """Извлечение сущностей и связей из чанка. Требование FR-1."""
 
+import json
+
+from assistant.infra.config import vocabulary
+from assistant.infra.grounding import CODE_TYPES, canonical_name, code_type, find_codes, find_names
 from assistant.infra.llm import LLMClient
-from assistant.infra.schemas import Chunk, ExtractionResult
+from assistant.infra.schemas import (
+    EXTRACTION_SCHEMA,
+    RELATION_SIGNATURES,
+    Chunk,
+    Entity,
+    ExtractionResult,
+    Relation,
+)
+
+_DIRECTIONS = "\n".join(f"{a} -{rel}-> {b}" for rel, (a, b) in RELATION_SIGNATURES.items())
+_PROMPT = f"""Извлеки из текста только явные факты в JSON. Направления:
+{_DIRECTIONS}
+Названия точно из текста. В entities только сущности без связей. Пример для отказа компрессора в AR-900:
+{{"entities":[],"relations":[{{"subject_type":"Model","subject":"AR-900","type":"FAILED",
+"object_type":"Component","object":"компрессор"}}]}}"""
+
+
+def _hint(text: str) -> str:
+    if "## Состав узлов" in text and "## Коды ошибок" in text:
+        return "Извлеки BELONGS_TO, для первой строки узлов HAS_PART, IS_A, SUPPLIED_BY, для первой ошибки INDICATES."
+    if "## Состав узлов" in text:
+        return "Извлеки BELONGS_TO и только для первой строки списка HAS_PART, IS_A, SUPPLIED_BY."
+    if "## Коды ошибок" in text:
+        return "Только INDICATES для первой строки списка ошибок."
+    if text.startswith("# Отчёт"):
+        return "Извлеки FAILED от модели оборудования к отказавшему узлу."
+    if text.startswith("# Регламент"):
+        return "От кода ошибки извлеки FIXED_BY и INDICATES. Нет ошибки — верни два пустых списка."
+    if text.startswith("# Сервисный бюллетень"):
+        return "Извлеки IS_A, SUPPLIED_BY и при замене REPLACED_BY от старой детали к новой."
+    return "Извлеки все факты по схеме."
+
+
+def _parse(content: str) -> dict:
+    """Проверяем оба массива, включая типы полей и перечисления из схемы сервера."""
+    data = json.loads(content)
+    for key, spec in EXTRACTION_SCHEMA["properties"].items():
+        if not isinstance(data[key], list):
+            raise ValueError(f"{key} должен быть списком")
+        for item in data[key]:
+            for field, rule in spec["items"]["properties"].items():
+                value = item[field]
+                if not isinstance(value, str) or ("enum" in rule and value not in rule["enum"]):
+                    raise ValueError(f"Недопустимое поле {field}")
+    return data
+
+
+def _expand_list(text: str, codes: list[str], relations: list[Relation]) -> list[Relation]:
+    """Переносим только подтверждённые моделью связи между колонками однотипных строк."""
+    models = [Entity("Model", code) for code in codes if code_type(code) == "Model"]
+    if len(models) != 1:
+        return []
+    rows = []
+    for line in text.splitlines():
+        if not line.startswith("- "):
+            continue
+        names = find_names(line.split("отказ узла")[-1], vocabulary())
+        row = [*models, *(Entity(code_type(code), code) for code in find_codes(line))]
+        row.extend(Entity(kind, name) for kind, name in names)
+        columns = {entity.type: entity for entity in row}
+        if len(columns) == len(row):  # Строку с неоднозначным значением колонки пропускаем.
+            rows.append(columns)
+
+    expanded = []
+    for rel in relations:
+        if rel.type not in {"HAS_PART", "IS_A", "SUPPLIED_BY", "INDICATES"}:
+            continue
+        left, right = RELATION_SIGNATURES[rel.type]
+        for sample in rows:
+            if sample.get(left) == rel.subject and sample.get(right) == rel.object:
+                for row in rows:
+                    if row.keys() == sample.keys():
+                        expanded.append(Relation(row[left], rel.type, row[right]))
+                break
+    return expanded
+
+
+def _ground(chunk: Chunk, codes: list[str], data: dict) -> ExtractionResult:
+    def checked(kind: str, raw: str) -> Entity | None:
+        name = canonical_name(kind, raw, vocabulary())
+        if not name or (kind in CODE_TYPES and name not in codes):
+            return None
+        return Entity(kind, name)
+
+    result = ExtractionResult(chunk.chunk_id, chunk.doc_id)
+    for item in data["entities"]:
+        entity = checked(item["type"], item["name"])
+        if entity:
+            result.entities.append(entity)
+        else:
+            result.dropped += 1
+    for item in data["relations"]:
+        source = checked(item["subject_type"], item["subject"])
+        target = checked(item["object_type"], item["object"])
+        if source and target and source != target:
+            relation = Relation(source, item["type"], target)
+            if relation.matches_schema():
+                result.relations.append(relation)
+                continue
+        result.dropped += 1
+
+    result.relations.extend(_expand_list(chunk.text, codes, result.relations))
+    result.relations = list(dict.fromkeys(result.relations))
+    for relation in result.relations:
+        result.entities.extend((relation.subject, relation.object))
+    result.entities = list(dict.fromkeys(result.entities))
+    return result
 
 
 def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
@@ -13,5 +123,18 @@ def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
     связь с отброшенным концом. Пригодятся `find_codes` и `canonical_name` из `assistant.infra.grounding`.
     Функция не падает ни на каком ответе модели: одна повторная попытка, затем пустой результат.
     """
-    # TODO: запрос к модели, разбор JSON, проверки по тексту чанка и словарю
-    raise NotImplementedError("Реализуйте extract_chunk")
+    codes = find_codes(chunk.text)
+    request = f"{chunk.text}\n\n{_hint(chunk.text)}"
+    if codes:
+        request += f" Коды: {', '.join(codes)}."
+    for attempt in range(2):
+        # Изменённый запрос при повторе обходит кеш предыдущего неполного JSON.
+        prompt = request if not attempt else request + " Ответ строго по схеме, без пояснений и повторов."
+        messages = [{"role": "system", "content": _PROMPT}, {"role": "user", "content": prompt}]
+        response = llm.chat(messages, json_schema=EXTRACTION_SCHEMA, max_tokens=512)
+        try:
+            data = _parse(response.content)
+        except (ValueError, KeyError, TypeError, RecursionError):
+            continue
+        return _ground(chunk, codes, data)
+    return ExtractionResult(chunk.chunk_id, chunk.doc_id)
