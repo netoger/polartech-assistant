@@ -1,64 +1,19 @@
-name: Проверка четырёх режимов
+name: Проверка сдаваемой версии
 on:
   push:
     branches: [validation]
 permissions:
   contents: read
-  actions: read
-env:
-  PYTHONUNBUFFERED: "1"
 jobs:
-  questions:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 80
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: checked-results
-          github-token: ${{ github.token }}
-          run-id: 50189934308
-          path: artifacts
-      - uses: ./.github/actions/environment
-      - name: Проверить поиск и агента с настоящей учебной ERP
-        run: |
-          uvicorn erp.app:app --port 8100 >erp.log 2>&1 &
-          curl --retry 15 --retry-all-errors --retry-delay 2 -fsS localhost:8100/health
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          from assistant.infra.cli import make_context, runner
-          context = make_context()
-          questions = [json.loads(row) for row in Path("data/questions_dev.jsonl").read_text().splitlines()]
-          for mode in ("local", "agent", "global"):
-              ask = runner(mode, context)
-              for row in questions[${{ matrix.shard }}::6]:
-                  result = ask(row["question"])
-                  print(mode, row["id"], result.text, [s.tool for s in result.steps], context.llm.stats)
-          PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: questions-${{ matrix.shard }}
-          path: artifacts/llm_cache
-          retention-days: 2
-
   replay:
-    needs: questions
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - name: Чистый клон версии сдачи
+        uses: actions/checkout@v4
         with:
-          pattern: questions-*
-          path: artifacts/llm_cache
-          merge-multiple: true
-      - name: Прогон с нуля по инструкции сдачи из кеша
+          ref: v1.0
+      - name: Сборка, индексация и оценка по инструкции ИТМО
         run: |
           cp .env.example .env
           make up
@@ -67,9 +22,10 @@ jobs:
           make lint
           make eval-all
           make eval-extraction
+      - name: Проверка заказа до подтверждения и неизменности результатов
+        run: |
           make ask MODE=agent
-      - uses: actions/upload-artifact@v4
-        with:
-          name: checked-results
-          path: artifacts
-          retention-days: 3
+          make ask MODE=agent Q="Оформи заказ: 2 штуки детали для устранения ошибки E-20 на BZ-120, склад Москва."
+          test -s REPORT.pdf
+          git diff --exit-code --stat -- artifacts/
+          test -z "$(git status --porcelain -- artifacts/)"
