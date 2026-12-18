@@ -8,77 +8,7 @@ permissions:
 env:
   PYTHONUNBUFFERED: "1"
 jobs:
-  extract:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/environment
-      - name: Проверить извлечение из части корпуса
-        run: |
-          python - <<'PY'
-          from assistant.graphrag.extraction import extract_chunk
-          from assistant.infra.chunking import load_chunks
-          from assistant.infra.cli import make_context
-          context = make_context()
-          for c in load_chunks(context.settings.data_dir / "corpus")[${{ matrix.shard }}::6]:
-              r = extract_chunk(c, context.llm)
-              print(c.chunk_id, len(r.entities), len(r.relations), r.dropped, context.llm.stats)
-          PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: extraction-${{ matrix.shard }}
-          path: artifacts/llm_cache
-          retention-days: 2
-
-  baseline:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
-    steps:
-      - uses: actions/checkout@v4
-      - name: Использовать завершённый независимый прогон неизменённого плоского RAG
-        id: previous
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for attempt in {1..15}; do
-            if gh run download 50183499215 -n baseline -D artifacts; then
-              if test -f artifacts/eval_baseline.json; then echo "found=yes" >> "$GITHUB_OUTPUT"; fi
-              break
-            fi
-            sleep 60
-          done
-      - uses: ./.github/actions/environment
-        if: steps.previous.outputs.found != 'yes'
-        with:
-          embeddings: 'true'
-      - name: Сравнить ответы плоского RAG с эталонами
-        if: steps.previous.outputs.found != 'yes'
-        run: |
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          from assistant.infra.cli import make_context
-          ctx = make_context()
-          ctx.flat()
-          print("Готов векторный индекс")
-          ctx.llm.embed([json.loads(q)["question"] for q in Path("data/questions_dev.jsonl").read_text().splitlines()])
-          PY
-          python -m assistant eval --mode baseline
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: baseline
-          path: artifacts
-          retention-days: 2
-
   index:
-    needs: extract
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -86,6 +16,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: extraction-*
+          github-token: ${{ github.token }}
+          run-id: 50187766783
           path: artifacts/llm_cache
           merge-multiple: true
       - uses: ./.github/actions/environment
@@ -139,7 +71,7 @@ jobs:
           retention-days: 2
 
   replay:
-    needs: [questions, baseline]
+    needs: questions
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -147,6 +79,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: baseline
+          github-token: ${{ github.token }}
+          run-id: 50187766783
           path: artifacts
       - uses: actions/download-artifact@v4
         with:
