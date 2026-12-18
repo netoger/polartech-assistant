@@ -8,32 +8,7 @@ permissions:
 env:
   PYTHONUNBUFFERED: "1"
 jobs:
-  index:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: extraction-*
-          github-token: ${{ github.token }}
-          run-id: 50187766783
-          path: artifacts/llm_cache
-          merge-multiple: true
-      - uses: ./.github/actions/environment
-      - run: |
-          python -m assistant eval-extraction
-          python -m assistant index
-          cat artifacts/communities.json
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: index
-          path: artifacts
-          retention-days: 2
-
   questions:
-    needs: index
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     strategy:
@@ -44,7 +19,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: index
+          name: checked-results
+          github-token: ${{ github.token }}
+          run-id: 50189934308
           path: artifacts
       - uses: ./.github/actions/environment
       - name: Проверить поиск и агента с настоящей учебной ERP
@@ -76,12 +53,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: baseline
-          github-token: ${{ github.token }}
-          run-id: 50187766783
-          path: artifacts
       - uses: actions/download-artifact@v4
         with:
           pattern: questions-*
