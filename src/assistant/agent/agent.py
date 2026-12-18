@@ -95,6 +95,28 @@ def _partial(results: list[dict], reason: str) -> str:
     return " ".join([*dict.fromkeys(facts), reason])
 
 
+def _next_request(question: str, steps: list[ToolStep]) -> str:
+    """Напоминаем модели, какие данные ещё нужно получить за пределами документов."""
+    completed = {step.tool for step in steps if not step.error}
+    text = question.lower()
+    needed = []
+    order = re.search(r"\b(?:оформ|закажи|закажите|создай заказ)", text) and _numbers(question)
+    if "check_stock" not in completed and re.search(
+        r"остат|наличи|есть ли|сколько штук" if order else r"склад|остат|наличи", text
+    ):
+        needed.append("check_stock")
+    if "get_price" not in completed and re.search(r"стоит|стоимост|цен[ауые]|ценой", text):
+        needed.append("get_price")
+    if order:
+        needed.append("create_service_order")
+    if not needed:
+        return ""
+    answer = (steps[-1].result or {}).get("answer", "")
+    parts = [code for code in find_codes(answer) if code.startswith("P-")]
+    target = parts[0] if len(parts) == 1 else "последней актуальной детали"
+    return f"Для {target} вызови " + ", ".join(needed) + ". Возьми остальные параметры из исходного запроса."
+
+
 def run_agent(
     question: str,
     llm: LLMClient,
@@ -113,19 +135,31 @@ def run_agent(
     и `pending_action`. Перед выдачей ответа коды, цены и остатки сверяются с вопросом
     и результатами инструментов.
     """
-    messages = [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": question}]
+    system = _SYSTEM
+    codes = find_codes(question)
+    if codes and not any(code.startswith("P-") for code in codes):
+        system += (
+            " Сначала обязательно вызови search_knowledge с полным вопросом пользователя. "
+            "Код ошибки и код модели нельзя использовать вместо part_id."
+        )
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": question}]
     steps: list[ToolStep] = []
     sources: list[str] = []
     results: list[dict] = []
     cache: dict[tuple, dict] = {}
     evidence = question
     corrected = False
+    reminded = False
 
     while len(steps) < max_steps:
         response = llm.chat(messages, tools=TOOL_SCHEMAS, max_tokens=192)
         messages.append(response.as_message())
         if not response.tool_calls:
             text = response.content.strip()
+            if not steps and not reminded and not text.endswith("?"):
+                reminded = True
+                messages.append({"role": "user", "content": "Сначала проверь исходный вопрос через инструмент."})
+                continue
             if not _grounded(text, question, evidence, results):
                 if corrected:
                     return AgentResult(_REFUSAL, steps, sources, refused=True)
@@ -175,7 +209,8 @@ def run_agent(
             sources = list(dict.fromkeys([*sources, *result.get("sources", [])]))
             if step.error == _UNAVAILABLE:
                 return AgentResult(_partial(results, _UNAVAILABLE), steps, sources)
-            if result.get("refused") and not results:
+            retry_local = result.get("refused") and name == "summarize_topic" and codes and not reminded
+            if result.get("refused") and not results and not retry_local:
                 reason = f"{_REFUSAL} {step.error}" if step.error else _REFUSAL
                 return AgentResult(reason, steps, sources, refused=True)
             # Имена документов показываем пользователю отдельно от контекста модели.
@@ -187,5 +222,18 @@ def run_agent(
                     results.append(result)
                     evidence += "\n" + str(observed)
             messages.append(tool_message(call, observed))
+        # Уточнение добавляем после всех результатов из одного сообщения с вызовами.
+        if not reminded and steps and steps[-1].result:
+            last = steps[-1]
+            cue = ""
+            if last.tool == "summarize_topic" and last.result.get("refused") and codes:
+                cue = "Проверь конкретный код через search_knowledge с исходным вопросом."
+            elif last.error and "part_id" in last.args and not results:
+                cue = "Уточни номер детали через search_knowledge по полному исходному вопросу."
+            elif last.tool == "search_knowledge" and not last.error and not last.result.get("refused"):
+                cue = _next_request(question, steps)
+            if cue:
+                reminded = True
+                messages.append({"role": "user", "content": cue})
 
     return AgentResult(_partial(results, "Работа прервана. Достигнут лимит шагов."), steps, sources)
