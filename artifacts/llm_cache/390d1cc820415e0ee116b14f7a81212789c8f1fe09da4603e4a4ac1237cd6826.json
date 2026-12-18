@@ -1,0 +1,1 @@
+{"id": "chatcmpl-657", "object": "chat.completion", "created": 1797555230, "model": "qwen3:4b-instruct-2507-q4_K_M", "system_fingerprint": "fp_ollama", "choices": [{"index": 0, "message": {"role": "assistant", "content": "BZ-120, детали для E-20, склад Москва"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 305, "completion_tokens": 19, "total_tokens": 324}}
