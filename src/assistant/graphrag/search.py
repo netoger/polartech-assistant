@@ -64,8 +64,30 @@ def _edges(graph: nx.DiGraph, anchors: list[str], suppliers: bool) -> list[tuple
 def _answer(text: str, facts: list[str], sources: set[str]) -> Answer:
     text = text.strip()
     unknown = set(find_codes(text)) - set(find_codes("\n".join(facts)))
-    refused = not text or text.lower().startswith(NO_DATA) or bool(unknown)
+    refused = not text or NO_DATA in text.lower() or bool(unknown)
     return Answer(NO_DATA if refused else text, sources=sorted(sources), facts=facts, refused=refused)
+
+
+def _current_part(graph: nx.DiGraph, anchors: list[str], edges: list[tuple[str, str]]) -> str | None:
+    """Проверяем однозначность пути модель → деталь → нужный узел и всех последующих замен."""
+    links = {(u, graph[u][v]["type"], v) for u, v in edges}
+    models = [n for n in anchors if graph.nodes[n]["type"] == "Model"]
+    components = {n for n in anchors if graph.nodes[n]["type"] == "Component"}
+    components.update(v for u, kind, v in links if u in anchors and kind == "INDICATES")
+    if len(models) != 1 or len(components) != 1:
+        return None
+    component = components.pop()
+    parts = {p for m, kind, p in links if m == models[0] and kind == "HAS_PART" and (p, "IS_A", component) in links}
+    visited = set()
+    while len(parts) == 1:
+        part = parts.pop()
+        if part in visited:
+            return None
+        visited.add(part)
+        parts = {v for u, kind, v in links if u == part and kind == "REPLACED_BY"}
+        if not parts:
+            return graph.nodes[part]["name"]
+    return None
 
 
 def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
@@ -80,7 +102,7 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     """
     graph = kb.graph
     anchors = _anchors(question, kb)
-    facts, lines, sources = [], [], set()
+    facts, lines, sources, edges = [], [], set(), []
     length = 0
     for u, v in _edges(graph, anchors, suppliers="постав" in question.lower()):
         edge = graph[u][v]
@@ -92,6 +114,7 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
         if length > FACT_LIMIT:
             break
         lines.append(line)
+        edges.append((u, v))
         facts.append(fact)
         sources.update(chunk.split("#")[0] for chunk in edge["sources"])
 
@@ -104,12 +127,30 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
         "Цены и остатки проверяются отдельно в ERP. "
         f"Если сведений нет, напиши «{NO_DATA}»."
     )
+    part = _current_part(graph, anchors, edges)
+    if part and "постав" not in question.lower():
+        prompt = (
+            "Твоя задача — только подобрать деталь по документам. "
+            "HAS_PART задаёт состав модели, IS_A обозначает узел, REPLACED_BY ведёт от старой детали к новой. "
+            "Ответь одним предложением с актуальным артикулом. Склад, цену и оформление проверит другой инструмент."
+        )
+    elif len(anchors) == 1:
+        prompt = (
+            "Ответь одним коротким предложением по фактам. FIXED_BY указывает регламент, INDICATES — узел, "
+            "SUPPLIED_BY — поставщика, BELONGS_TO — линейку, HAS_PART — состав модели. "
+            "REPLACED_BY ведёт от снятой детали к новой. Копируй точные коды без пояснений."
+        )
     context = "\n".join(lines)
     reply = llm.chat(
         [{"role": "system", "content": prompt}, {"role": "user", "content": f"{context}\n\n{question}"}],
         max_tokens=128,
     )
-    return _answer(reply.content, facts, sources)
+    answer = _answer(reply.content, facts, sources)
+    # Если модель приписала лишний код или ответила только про склад, сохраняем
+    # проверяемую часть ответа. У неоднозначного пути такого запасного ответа нет.
+    if part and "постав" not in question.lower() and (answer.refused or part not in find_codes(answer.text)):
+        return Answer(f"Актуальная деталь — {part}.", sources=sorted(sources), facts=facts)
+    return answer
 
 
 def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
@@ -123,7 +164,7 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
         "По сводке дай ответ в несколько слов с точными кодами и числами. "
         'JSON: answer и полезность score от 0 до 10. Нет прямых данных: {"answer":"","score":0}.'
     )
-    partials, sources = [], set()
+    partials, sources, variants = [], set(), []
     for community in kb.communities:
         reply = llm.chat(
             [{"role": "system", "content": prompt}, {"role": "user", "content": f"{community.summary}\n\n{question}"}],
@@ -136,14 +177,24 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
             continue
         if partial.score > 0 and partial.answer.strip():
             partials.append(partial.answer.strip())
+            lines = [
+                graph_name
+                for graph_name in kb.vocabulary.get("ProductLine", [])
+                if graph_name.lower() in community.summary.lower()
+            ]
+            label = ", ".join(lines) or "линейка не указана"
+            variants.append(f"{label} (оценка {partial.score}/10) — {partial.answer.strip()}")
             _, documents = community_context(community, kb.graph)
             sources.update(documents)
 
     if not partials:
         return Answer(NO_DATA, refused=True)
 
-    context = "\n".join(partials)
-    prompt = f"Объедини частичные ответы кратко, сохрани коды и числа. Если ответа нет, напиши «{NO_DATA}»."
+    context = "\n".join(variants)
+    prompt = (
+        "Дай краткий ответ по отобранным вариантам. Учитывай только запрошенную линейку, если она названа. "
+        "При одном варианте передай его содержание. Оценки полезности не включай в ответ. Коды копируй точно."
+    )
     reply = llm.chat(
         [{"role": "system", "content": prompt}, {"role": "user", "content": f"{context}\n\n{question}"}],
         max_tokens=128,
