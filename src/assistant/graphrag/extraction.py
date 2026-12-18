@@ -1,6 +1,7 @@
 """Извлечение сущностей и связей из чанка. Требование FR-1."""
 
 import json
+import re
 
 from assistant.infra.config import vocabulary
 from assistant.infra.grounding import CODE_TYPES, canonical_name, code_type, find_codes, find_names
@@ -82,7 +83,12 @@ def _expand_list(text: str, codes: list[str], relations: list[Relation]) -> list
     for line in text.splitlines():
         if not line.startswith("- "):
             continue
-        names = find_names(line.split("отказ узла")[-1], vocabulary())
+        description = line.split("отказ узла")[-1]
+        names = [
+            (kind, name)
+            for kind, name in find_names(description, vocabulary())
+            if re.search(rf"\b{re.escape(name)}\b", description, re.I)
+        ]
         row = [*models, *(Entity(code_type(code), code) for code in find_codes(line))]
         row.extend(Entity(kind, name) for kind, name in names)
         columns = {entity.type: entity for entity in row}
@@ -99,8 +105,41 @@ def _expand_list(text: str, codes: list[str], relations: list[Relation]) -> list
                 for row in rows:
                     if row.keys() == sample.keys():
                         expanded.append(Relation(row[left], rel.type, row[right]))
+                        # В списке состава название узла — отдельное поле той же строки.
+                        # Модель иногда пишет «узел» вместо конкретного значения IS_A.
+                        if rel.type == "HAS_PART" and "Component" in row and "## Состав узлов" in text:
+                            expanded.append(Relation(row["Part"], "IS_A", row["Component"]))
                 break
     return expanded
+
+
+def _bulletin_links(text: str, data: dict, result: ExtractionResult) -> list[Relation]:
+    """Сверяем направление замены с явным указанием старой и новой деталей в бюллетене."""
+    if not text.startswith("# Сервисный бюллетень"):
+        return []
+    before, marker, after = text.partition("Вместо неё устанавливается")
+    if not marker or "снята с производства" not in before:
+        return []
+    parts = [e for e in result.entities if e.type == "Part"]
+    old = {e for e in parts if e.name in find_codes(before)}
+    new = {e for e in parts if e.name in find_codes(after.partition(".")[0])}
+    if len(old) != 1 or len(new) != 1 or old == new:
+        return []
+    source, target = old.pop(), new.pop()
+    replacement = Relation(source, "REPLACED_BY", target)
+    links = []
+    # Опечатку внутри связи отклоняем. Для независимого восстановления нужны обе
+    # извлечённые сущности, тип замены от модели и поставщик именно новой детали.
+    if replacement not in result.relations:
+        proposed = any(r["type"] == "REPLACED_BY" and r["subject"] == source.name for r in data["relations"])
+        supplied = any(r.type == "SUPPLIED_BY" and r.subject == target for r in result.relations)
+        if not (proposed and supplied):
+            return []
+        links.append(replacement)
+    for kind, name in find_names(before, vocabulary()):
+        if kind == "Component" and f"({name})" in before.lower():
+            links.append(Relation(source, "IS_A", Entity(kind, name)))
+    return links
 
 
 def _ground(chunk: Chunk, codes: list[str], data: dict) -> ExtractionResult:
@@ -128,6 +167,7 @@ def _ground(chunk: Chunk, codes: list[str], data: dict) -> ExtractionResult:
         result.dropped += 1
 
     result.relations.extend(_expand_list(chunk.text, codes, result.relations))
+    result.relations.extend(_bulletin_links(chunk.text, data, result))
     result.relations = list(dict.fromkeys(result.relations))
     for relation in result.relations:
         result.entities.extend((relation.subject, relation.object))
